@@ -54,22 +54,35 @@
 	window.addEventListener('focus', openPending);
 	window.addEventListener('pageshow', openPending);
 
+	const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+		(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+	let lastHandledId = null;
+
 	// A tapped notification opens its page. The service worker sends 'web-push:open' when it focuses
 	// this window, and also keeps the url in Cache Storage for a minute: on iOS/iPadOS the message is
 	// lost while the app is suspended in the background, so the page looks there as soon as it is
 	// visible again. Whichever comes first opens the page and removes the stored url.
-	function openUrl(url) {
+	function openUrl(url, id) {
 		if (typeof url !== 'string' || !url.startsWith('/')) {
 			return;
+		}
+		if (id && id === lastHandledId) {
+			return;
+		}
+		if (id) {
+			lastHandledId = id;
 		}
 		const here = window.location.pathname + window.location.search + window.location.hash;
 		if (url === here) {
 			return;
 		}
-		if (ajaxify.check(url)) {
+		// On iOS/iPadOS waking from background, ajaxify.go() frequently aborts on a still-waking
+		// XHR/socket connection and loses the navigation. A native location.assign() follows
+		// /post/:pid and /message/:mid redirects reliably without depending on ajaxify/socket.
+		if (!isIOS && typeof ajaxify !== 'undefined' && ajaxify.check && ajaxify.check(url)) {
 			ajaxify.go(url);
 		} else {
-			window.location.href = url;
+			window.location.assign(url);
 		}
 	}
 	async function takePending() {
@@ -80,39 +93,41 @@
 				return null;
 			}
 			await cache.delete('/__web-push-pending');
-			const { url, at } = await res.json();
-			return Date.now() - at < 60000 ? url : null;
+			const data = await res.json();
+			return data && Date.now() - data.at < 60000 ? data : null;
 		} catch (e) {
 			return null;
 		}
 	}
-	// The tap can be handled a moment after the page is back, so look again for a few seconds.
-	let looking = false;
+	// Each return to foreground starts a fresh polling pass (cancelling any stale slow wait)
+	// so the pending URL is picked up immediately even if notificationclick finishes a moment later.
+	let pollGen = 0;
 	async function openPending() {
-		if (looking || document.visibilityState !== 'visible') {
+		if (document.visibilityState !== 'visible') {
 			return;
 		}
-		looking = true;
-		try {
-			for (const wait of [0, 400, 1000, 2000, 3500]) {
+		const gen = ++pollGen;
+		for (const wait of [0, 150, 400, 900, 1800, 3200]) {
+			if (wait) {
 				// eslint-disable-next-line no-await-in-loop
 				await new Promise(resolve => setTimeout(resolve, wait));
-				// eslint-disable-next-line no-await-in-loop
-				const url = await takePending();
-				if (url) {
-					openUrl(url);
-					return;
-				}
 			}
-		} finally {
-			looking = false;
+			if (gen !== pollGen || document.visibilityState !== 'visible') {
+				return;
+			}
+			// eslint-disable-next-line no-await-in-loop
+			const item = await takePending();
+			if (item && item.url) {
+				openUrl(item.url, item.id);
+				return;
+			}
 		}
 	}
 	navigator.serviceWorker.addEventListener('message', async (event) => {
-		const { action, url } = event.data || {};
+		const { action, url, id } = event.data || {};
 		if (action === 'web-push:open') {
 			await takePending();
-			openUrl(url);
+			openUrl(url, id);
 		}
 	});
 	openPending();
