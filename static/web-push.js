@@ -99,29 +99,132 @@ self.addEventListener('message', (event) => {
 	}
 });
 
+// The page a tapped notification should open, when an existing window is focused. iOS/iPadOS
+// suspends a home-screen app in the background: the message sent to it is dropped, and the
+// service worker itself is stopped right after the click, so the url is kept in Cache Storage,
+// which the page reads when it becomes visible again (public/lib/main.js).
+const WEB_PUSH_PENDING_CACHE = 'web-push-pending';
+const WEB_PUSH_PENDING_KEY = '/__web-push-pending';
+
+async function webPushSetPending(url, id) {
+	try {
+		const cache = await caches.open(WEB_PUSH_PENDING_CACHE);
+		await cache.put(WEB_PUSH_PENDING_KEY, new Response(JSON.stringify({ url, id, at: Date.now() }), {
+			headers: { 'content-type': 'application/json' },
+		}));
+	} catch (e) {
+		// no Cache Storage – postMessage / openWindow still run
+	}
+}
+
+async function webPushClearPending() {
+	try {
+		const cache = await caches.open(WEB_PUSH_PENDING_CACHE);
+		await cache.delete(WEB_PUSH_PENDING_KEY);
+	} catch (e) {
+		// ignore
+	}
+}
+
 self.addEventListener('notificationclick', (event) => {
 	event.notification.close();
-	let target;
+	let target = null;
 	if (event.notification.data && event.notification.data.url) {
-		target = new URL(event.notification.data.url);
+		try {
+			target = new URL(event.notification.data.url, self.registration.scope);
+		} catch (e) {
+			target = null;
+		}
+	}
+	if (!target) {
+		return;
 	}
 
-	// This looks to see if the current is already open and focuses if it is
-	event.waitUntil(
-		self.clients
-			.matchAll({ type: 'window' })
-			.then((clientList) => {
-				for (const client of clientList) {
-					const { hostname } = new URL(client.url);
-					if (target && hostname === target.hostname && 'focus' in client) {
-						client.postMessage({
-							action: 'ajaxify',
-							url: target.pathname,
-						});
-						return client.focus();
-					}
+	const targetHref = target.href;
+	const targetUrl = target.pathname + target.search + target.hash;
+	const clickId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+	// Write to Cache Storage in parallel (never block openWindow/focus on Cache Storage,
+	// because iOS WebKit requires fresh user activation from notificationclick).
+	const savePending = webPushSetPending(targetUrl, clickId);
+
+	const openTarget = (async () => {
+		const clientList = await self.clients.matchAll({
+			type: 'window',
+			includeUncontrolled: true,
+		});
+		const ua = (self.navigator && self.navigator.userAgent) || '';
+		const isIOS = /iPhone|iPad|iPod/.test(ua);
+		const own = clientList.find((c) => {
+			try {
+				return new URL(c.url).hostname === target.hostname;
+			} catch (e) {
+				return false;
+			}
+		});
+
+		if (isIOS) {
+			if (own) {
+				// 1. Message immediately (handles foreground / still-awake window right away).
+				try {
+					own.postMessage({ action: 'web-push:open', url: targetUrl, id: clickId });
+				} catch (e) { /* ignore */ }
+
+				// 2. Focus first (catching WebKit's "WindowClient focus failed" when waking/killed).
+				let focused = false;
+				if ('focus' in own) {
+					try {
+						await own.focus();
+						focused = true;
+					} catch (e) { /* fall through to openWindow */ }
 				}
-				if (self.clients.openWindow) return self.clients.openWindow(target.pathname);
-			})
-	);
+
+				// 3. If focus failed, fall back to openWindow(full URL); otherwise try navigate(full URL).
+				if (!focused && self.clients.openWindow) {
+					try {
+						const opened = await self.clients.openWindow(targetHref);
+						if (opened && new URL(opened.url).pathname !== '/' && target.pathname !== '/') {
+							await savePending;
+							await webPushClearPending();
+						}
+					} catch (e) { /* pending cache in main.js still navigates */ }
+					return;
+				}
+				if ('navigate' in own) {
+					try {
+						const prevUrl = own.url;
+						const navigated = await own.navigate(targetHref);
+						if (navigated && navigated.url && navigated.url !== prevUrl && new URL(navigated.url).pathname !== '/') {
+							await savePending;
+							await webPushClearPending();
+						}
+					} catch (e) { /* pending cache / postMessage in main.js navigates */ }
+				}
+				return;
+			}
+
+			// App was closed: openWindow immediately with full absolute URL.
+			if (self.clients.openWindow) {
+				try {
+					const opened = await self.clients.openWindow(targetHref);
+					if (opened && new URL(opened.url).pathname !== '/' && target.pathname !== '/') {
+						await savePending;
+						await webPushClearPending();
+					}
+				} catch (e) { /* pending cache is picked up on launch */ }
+			}
+			return;
+		}
+
+		// Desktop / Android
+		if (own && 'focus' in own) {
+			own.postMessage({ action: 'web-push:open', url: targetUrl, id: clickId });
+			return own.focus();
+		}
+		if (self.clients.openWindow) {
+			return self.clients.openWindow(targetHref);
+		}
+	})();
+
+	event.waitUntil(Promise.all([savePending, openTarget]));
 });
